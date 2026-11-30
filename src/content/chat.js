@@ -153,6 +153,12 @@
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         submit();
+      } else if (e.repeat && (e.key === "Backspace" || e.key === "Delete") && !e.isComposing) {
+        // Thunderbird cancels a held Backspace or Delete wherever a message is displayed,
+        // so that a long key press cannot delete several mails. That reaches this box
+        // too and cannot be switched off from here: the repeats are carried out here.
+        e.preventDefault();
+        erase(input, e.key === "Delete", e.ctrlKey || e.altKey);
       }
     });
     input.addEventListener("input", () => {
@@ -196,6 +202,24 @@
     if (ui && !ui.quote.hidden) {
       ui.quote.hidden = true;
     }
+  }
+
+  /**
+   * What Backspace (or Delete, with `forward`) does in a text box: the selection goes,
+   * else the character at the caret, or with `word` everything up to the edge of the word.
+   */
+  function erase(input, forward, word) {
+    const at = input.selectionStart;
+    if (word && at === input.selectionEnd) {
+      const run = "(?:[\\p{L}\\p{N}_]+|[^\\p{L}\\p{N}_\\s]+)?";
+      if (forward) {
+        input.setSelectionRange(at, at + new RegExp(`^\\s*${run}`, "u").exec(input.value.slice(at))[0].length);
+      } else {
+        input.setSelectionRange(at - new RegExp(`${run}\\s*$`, "u").exec(input.value.slice(0, at))[0].length, at);
+      }
+    }
+    // Through the editor, so that it can be undone and the "input" event follows.
+    document.execCommand(forward ? "forwardDelete" : "delete");
   }
 
   /** The selected text goes into the reply as "> " lines; sending turns those into a real quote. */

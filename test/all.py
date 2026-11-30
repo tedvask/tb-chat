@@ -158,6 +158,52 @@ info = tb.js("""const row = [...chatRoot().querySelectorAll(".row")].at(-1);
   return { quotes: [...row.querySelectorAll(".quote")].map(q => q.textContent), text: row.querySelector(".text").textContent, local: row.className.includes("local") };""")
 check("quote: shown as a quote in the chat, also after the copy from Sent arrives", info["quotes"] == ["Тесты ещё идут."] and "Понял, жду." in info["text"] and not info["local"], info)
 
+# A held Backspace or Delete: Thunderbird cancels the repeats wherever a message is displayed
+tb.select("g3@agents.example"); tb.chat()
+r = tb.js("""
+  const root = chatRoot(), b = msgBrowser(), win = b.contentWindow, ta = root.querySelector("textarea");
+  window.focus(); b.focus(); ta.focus();
+  let inputs = 0; ta.addEventListener("input", () => inputs++);
+  const tip = Cc["@mozilla.org/text-input-processor;1"].createInstance(Ci.nsITextInputProcessor);
+  tip.beginInputTransactionForTests(window);
+  const key = (key, repeat) => new KeyboardEvent("", { key, code: key == "Control" ? "ControlLeft" : key, keyCode: KeyboardEvent["DOM_VK_" + { Backspace: "BACK_SPACE", Delete: "DELETE", Control: "CONTROL" }[key]], repeat });
+  const hold = (name, times) => { tip.keydown(key(name, false)); for (let i = 1; i < times; i++) tip.keydown(key(name, true)); tip.keyup(key(name, false)); };
+  const repeats = (name, times) => { for (let i = 0; i < times; i++) tip.keydown(key(name, true)); tip.keyup(key(name, false)); };
+  const out = {};
+  ta.value = "abcdefghij"; ta.setSelectionRange(10, 10); hold("Backspace", 5); out.back = ta.value;
+  ta.setSelectionRange(0, 0); hold("Delete", 3); out.del = ta.value; out.inputs = inputs;
+  ta.setSelectionRange(1, 1); win.document.execCommand("undo"); out.undo = ta.value;
+  ta.value = "раз, два три"; ta.setSelectionRange(12, 12);
+  // (only the repeats: what the first press of Ctrl+Backspace does is up to the desktop's key bindings)
+  tip.keydown(key("Control", false)); repeats("Backspace", 3); out.words = ta.value;
+  ta.value = "раз, два три"; ta.setSelectionRange(0, 0); repeats("Delete", 2); tip.keyup(key("Control", false)); out.wordsForward = ta.value;
+  ta.value = ""; ta.dispatchEvent(new win.Event("input"));
+  return out;""")
+check("typing: a held Backspace or Delete keeps erasing, and what it erased comes back with undo",
+      r["back"] == "abcde" and r["del"] == "de" and r["inputs"] == 8 and r["undo"] == "abcde", r)
+check("typing: held with Ctrl they erase word by word", r["words"] == "раз" and r["wordsForward"] == " два три", r)
+
+# A reply that leaves as plain text + HTML comes back as an HTML bubble: the line breaks
+# and the indentation Thunderbird puts into the HTML source must not show in it.
+tb.js('Services.prefs.setIntPref("mail.default_send_format", 3);')
+raw = quick_reply("Первый абзац, такой длинный, что Thunderbird переносит его в исходнике письма: слова слова слова слова слова слова слова слова слова слова.\n\nВторой абзац.")
+tb.js('Services.prefs.clearUserPref("mail.default_send_format");')
+time.sleep(4)
+r = tb.js("""
+  const row = [...chatRoot().querySelectorAll(".row")].at(-1), html = row.querySelector(".html");
+  const m = html && html.openOrClosedShadowRoot.querySelector(".m");
+  if (!m) return { html: false, cls: row.className };
+  const kids = [...m.children].map(k => k.getBoundingClientRect()), line = parseFloat(msgBrowser().contentWindow.getComputedStyle(m).lineHeight);
+  const out = { html: true, local: row.className.includes("local"), kids: kids.length, gap: (kids.at(-1).top - kids[0].bottom) / line, source: m.innerHTML.includes("\\n") };
+  // the first paragraph is as tall as it is without the line breaks of the source
+  const first = m.firstElementChild; out.asSent = first.getBoundingClientRect().height;
+  first.textContent = first.textContent.replace(/\\s+/g, " "); out.joined = first.getBoundingClientRect().height;
+  return out;""")
+check("HTML bubble: the reply was sent as plain text + HTML and is shown from its HTML part",
+      "multipart/alternative" in raw and r["html"] and not r["local"] and r["kids"] == 3 and r["source"], (r, [l for l in raw.split("\r\n") if l.startswith("Content-Type")]))
+check("HTML bubble: one empty line between the paragraphs, no line breaks from the HTML source",
+      r["html"] and 0.9 < r["gap"] < 1.2 and r["asSent"] == r["joined"], r)
+
 # "Open in standard view" on a bubble: a tab with the plain message
 tb.select("a4@example.test"); tb.chat()
 r = tb.js("""

@@ -83,7 +83,8 @@ textarea:focus { border-color: var(--accent); outline: 0; }
 // Styles for the inside of a bubble that shows the HTML of a mail. Each such
 // bubble has a shadow root of its own, so the mail's CSS stays in its bubble.
 var TBCHAT_HTML_CSS = `
-.m { overflow-x: auto; overflow-wrap: anywhere; contain: layout; }
+/* white-space: the bubble around is "pre-wrap" for plain text, which would show the line breaks of the HTML source. */
+.m { overflow-x: auto; overflow-wrap: anywhere; white-space: normal; contain: layout; }
 .m.paper { color-scheme: light; margin: 3px 0; padding: 8px 10px; border-radius: 9px; background: #fff; color: #1b1b1b; }
 @media (prefers-color-scheme: dark) {
   /* Colours picked for a white page are unreadable on a dark bubble. */
