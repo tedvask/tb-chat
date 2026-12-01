@@ -24,6 +24,14 @@
   // heights: { key, block, top, y }. null once the reader has scrolled away.
   let stick = null;
   let sending = false;
+  // A reply answers the newest message and goes to everyone on it, unless changed in the chat:
+  let target = null; // { key, full }: the message picked to answer; full = with a quote of all of it
+  let reply = { to: [], cc: [] }; // who a reply to that message goes to
+  let custom = null; // the same, once changed by hand
+  let people = []; // everyone in the conversation: who can be added
+  let hit = null; // { key, needles, until }: text to light up in a message once it is on screen
+  let findId = 0;
+  let quoteFrom = null; // the message the current selection was made in
   let draftTimer = null;
   let needTimer = null;
   const needed = new Set();
@@ -116,6 +124,25 @@
     from.addEventListener("change", () => port.postMessage({ t: "from", identityId: from.value }));
     const to = el("div", "to");
     head.append(from, to);
+
+    // What the reply answers, when that is not simply the newest message.
+    const targetBar = el("div", "target");
+    targetBar.hidden = true;
+    const targetGo = el("button", "tgo");
+    targetGo.type = "button";
+    targetGo.addEventListener("click", () => target && jumpTo(target.key));
+    const targetX = el("button", "tx", "✕");
+    targetX.type = "button";
+    targetX.title = t("cancelTarget");
+    targetX.setAttribute("aria-label", t("cancelTarget"));
+    targetX.addEventListener("click", () => setTarget(null));
+    targetBar.append(targetGo, targetX);
+
+    const pick = el("div", "pick");
+    pick.hidden = true;
+    const toast = el("div", "toast");
+    toast.hidden = true;
+    toast.setAttribute("role", "status");
     const line = el("div", "line");
     const input = el("textarea");
     input.rows = 1;
@@ -129,7 +156,7 @@
     send.title = t("sendTitle");
     const err = el("div", "err");
     line.append(input, full, send);
-    composer.append(jump, head, line, err);
+    composer.append(jump, targetBar, head, line, err, pick);
 
     // "Quote" comes up next to a selection made in the messages and puts it into the reply.
     const quote = el("button", "qpill", t("quote"));
@@ -138,27 +165,38 @@
     quote.title = t("quoteTitle");
     quote.addEventListener("mousedown", e => e.preventDefault()); // the click must not drop the selection
     quote.addEventListener("click", quoteSelection);
-    list.addEventListener("mouseup", e => setTimeout(() => offerQuote(e.clientX, e.clientY), 0));
+    list.addEventListener("mouseup", e => {
+      const row = e.target.closest?.(".row");
+      setTimeout(() => offerQuote(e.clientX, e.clientY, row?.dataset.key), 0);
+    });
+    // A click on a message picks it: its "reply" arrow stays in view.
+    list.addEventListener("click", e => {
+      const row = e.target.closest?.(".row");
+      for (const other of list.querySelectorAll(".row[data-picked]")) {
+        if (other !== row) {
+          other.removeAttribute("data-picked");
+        }
+      }
+      if (row && !selectedText()) {
+        row.setAttribute("data-picked", "");
+      }
+    });
+    wrap.addEventListener("mousedown", e => {
+      if (!pick.hidden && !e.target.closest?.(".pick, .cadd")) {
+        pick.hidden = true;
+      }
+    });
     document.addEventListener("selectionchange", () => {
       if (!selectedText()) {
         hideQuote();
       }
     });
 
-    // Keep Thunderbird's single-key shortcuts (a = archive, j = junk, ...) away from typing.
-    for (const type of ["keydown", "keypress", "keyup"]) {
-      input.addEventListener(type, e => e.stopPropagation());
-    }
+    shield(input);
     input.addEventListener("keydown", e => {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
         e.preventDefault();
         submit();
-      } else if (e.repeat && (e.key === "Backspace" || e.key === "Delete") && !e.isComposing) {
-        // Thunderbird cancels a held Backspace or Delete wherever a message is displayed,
-        // so that a long key press cannot delete several mails. That reaches this box
-        // too and cannot be switched off from here: the repeats are carried out here.
-        e.preventDefault();
-        erase(input, e.key === "Delete", e.ctrlKey || e.altKey);
       }
     });
     input.addEventListener("input", () => {
@@ -169,7 +207,7 @@
     send.addEventListener("click", submit);
     full.addEventListener("click", () => port.postMessage({ t: "compose" }));
 
-    wrap.append(bar, list, composer, quote);
+    wrap.append(bar, list, composer, quote, toast);
     root.append(style, wrap);
     document.body.prepend(host);
 
@@ -178,18 +216,38 @@
       applyStick();
       updateJump();
     }).observe(list);
+    // The reply box grows with the text: things that stay clear of it follow its height.
+    new ResizeObserver(() => wrap.style.setProperty("--ch", composer.offsetHeight + "px")).observe(composer);
     document.addEventListener("visibilitychange", reportSeen);
 
-    ui = { wrap, bar, count, older, toggle, list, jump, from, to, input, send, full, err, quote };
+    ui = { wrap, bar, count, older, toggle, list, jump, from, to, input, send, full, err, quote, targetBar, targetGo, pick, toast };
+  }
+
+  /** A box to type in, inside a displayed message: Thunderbird's own keys must not act on the typing. */
+  function shield(input) {
+    // Single-key shortcuts (a = archive, j = junk, ...) stay away.
+    for (const type of ["keydown", "keypress", "keyup"]) {
+      input.addEventListener(type, e => e.stopPropagation());
+    }
+    input.addEventListener("keydown", e => {
+      if (e.repeat && (e.key === "Backspace" || e.key === "Delete") && !e.isComposing) {
+        // Thunderbird cancels a held Backspace or Delete wherever a message is displayed,
+        // so that a long key press cannot delete several mails. That reaches this box
+        // too and cannot be switched off from here: the repeats are carried out here.
+        e.preventDefault();
+        erase(input, e.key === "Delete", e.ctrlKey || e.altKey);
+      }
+    });
   }
 
   const selectedText = () => String(window.getSelection() || "").replace(/\u00a0/g, " ").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 
-  function offerQuote(x, y) {
+  function offerQuote(x, y, key) {
     if (original || !selectedText()) {
       hideQuote();
       return;
     }
+    quoteFrom = key || null;
     const pill = ui.quote;
     pill.hidden = false;
     const { width, height } = pill.getBoundingClientRect();
@@ -230,6 +288,10 @@
       return;
     }
     const quoted = text.split("\n").map(line => (line.trim() ? `> ${line}` : ">")).join("\n");
+    // The reply then answers the message the piece is from, unless a message was picked as a whole.
+    if (quoteFrom && rows.has(quoteFrom) && !rows.get(quoteFrom).item.local && !target?.full && target?.key !== quoteFrom) {
+      setTarget(quoteFrom, false);
+    }
     const input = ui.input;
     const before = input.value && !input.value.endsWith("\n") ? input.value + "\n" : input.value;
     input.value = `${before}${quoted}\n`;
@@ -238,6 +300,310 @@
     input.focus();
     input.setSelectionRange(input.value.length, input.value.length);
     input.scrollTop = input.scrollHeight;
+  }
+
+  const nameOf = item => (item.mine ? t("you") : item.from.name || item.from.email);
+
+  const BLOCK = "br, div, p, li, tr, td, th, h1, h2, h3, h4, h5, h6, pre, table, ul, ol, blockquote";
+
+  /**
+   * The text under `root` as one line, white space collapsed, with the place of
+   * every character: { text, at: [[textNode, offset] | null, ...] }.
+   */
+  function scanText(root, { quotes = true } = {}) {
+    const chars = [];
+    const at = [];
+    let space = true;
+    let block = null;
+    const gap = () => {
+      if (!space) {
+        chars.push(" ");
+        at.push(null);
+        space = true;
+      }
+    };
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    for (let node; (node = walker.nextNode()); ) {
+      if (node.nodeType === 1) {
+        if (node.tagName === "BR") {
+          gap();
+        }
+        continue;
+      }
+      const parent = node.parentElement;
+      if (parent.closest("button, style") || (!quotes && parent.closest("blockquote, .quote"))) {
+        continue;
+      }
+      // Text of another paragraph does not run on from the one before.
+      const inBlock = parent.closest(BLOCK);
+      if (inBlock !== block) {
+        gap();
+        block = inBlock;
+      }
+      const data = node.data;
+      for (let i = 0; i < data.length; i++) {
+        if (/\s/.test(data[i])) {
+          gap();
+        } else {
+          chars.push(data[i]);
+          at.push([node, i]);
+          space = false;
+        }
+      }
+    }
+    return { text: chars.join("").trimEnd(), at };
+  }
+
+  /** The beginning of what a message says itself (not what it quotes). */
+  function snippetOf(entry) {
+    if (!entry.hasBody || !entry.content) {
+      return "";
+    }
+    entry.plain ??= scanText(entry.content, { quotes: false }).text.slice(0, 140);
+    return entry.plain;
+  }
+
+  /** Wrap the first occurrence of `needle` under `root` in <mark> elements; returns them. */
+  function markText(root, needle) {
+    const { text, at } = scanText(root);
+    const from = text.indexOf(needle);
+    if (from < 0) {
+      return [];
+    }
+    const [startNode, startOffset] = at[from];
+    const [endNode, endOffset] = at[from + needle.length - 1];
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset + 1);
+    const nodes = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node; (node = walker.nextNode()); ) {
+      if (range.intersectsNode(node) && !node.parentElement.closest("button, style")) {
+        nodes.push(node);
+      }
+    }
+    const marks = [];
+    for (const node of nodes) {
+      const start = node === startNode ? startOffset : 0;
+      const end = node === endNode ? endOffset + 1 : node.data.length;
+      if (start >= end || !node.data.slice(start, end).trim()) {
+        continue;
+      }
+      let piece = node;
+      if (end < piece.data.length) {
+        piece.splitText(end);
+      }
+      if (start > 0) {
+        piece = piece.splitText(start);
+      }
+      const mark = el("mark", "hit");
+      piece.replaceWith(mark);
+      mark.append(piece);
+      marks.push(mark);
+    }
+    return marks;
+  }
+
+  /** Light up the looked-for text in a message that is on screen, for a few seconds. */
+  function markHit(entry) {
+    const needles = hit.needles;
+    hit = null;
+    const marks = needles.flatMap(needle => markText(entry.content, needle));
+    if (!marks.length) {
+      return;
+    }
+    // In a long message the place itself, not just the message, comes into view.
+    const box = marks[0].getBoundingClientRect();
+    if (box.top < ui.bar.offsetHeight + 8 || box.bottom > ui.input.getBoundingClientRect().top - 40) {
+      marks[0].scrollIntoView({ block: "center" });
+    }
+    setTimeout(() => marks.forEach(mark => mark.classList.add("out")), 2600);
+    setTimeout(() => {
+      for (const mark of marks) {
+        const parent = mark.parentNode;
+        if (parent) {
+          mark.replaceWith(...mark.childNodes);
+          parent.normalize();
+        }
+      }
+    }, 3400);
+  }
+
+  /** Go to a message of the conversation and make it stand out; optionally light up text in it. */
+  function jumpTo(key, needles) {
+    const entry = rows.get(key);
+    if (!entry) {
+      return;
+    }
+    stick = { key, block: "center" };
+    applyStick();
+    updateJump();
+    entry.row.removeAttribute("data-flash");
+    void entry.row.offsetWidth; // so that the animation starts again on a second click
+    entry.row.setAttribute("data-flash", "");
+    setTimeout(() => entry.row.removeAttribute("data-flash"), 2300);
+    hit = needles?.length ? { key, needles, until: Date.now() + 10000 } : null;
+    if (hit && entry.hasBody && !entry.big) {
+      markHit(entry);
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(text) {
+    ui.toast.textContent = text;
+    ui.toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (ui.toast.hidden = true), 2800);
+  }
+
+  /** A click on a quote: go to the message the quoted lines are from and light them up there. */
+  function onQuoteClick(event, quote, row) {
+    if (event.defaultPrevented || selectedText() || event.target.closest?.("a, button") || !row) {
+      return;
+    }
+    const lines = quote.innerText.split("\n").map(line => line.replace(/\s+/g, " ").trim().slice(0, 400));
+    let needles = [...new Set(lines.filter(line => line.replace(/[^\p{L}\p{N}]/gu, "").length >= 4))].sort((a, b) => b.length - a.length).slice(0, 8);
+    if (!needles.length) {
+      needles = [lines.join(" ").trim()].filter(line => line.length > 1);
+    }
+    if (needles.length) {
+      port.postMessage({ t: "find", id: ++findId, key: row.dataset.key, needles });
+      hit = { find: findId, needles };
+    }
+  }
+
+  /** Pick the message the reply answers (null: the newest one again). */
+  function setTarget(key, full) {
+    target = key ? { key, full: !!full } : null;
+    custom = null;
+    renderTarget();
+    port.postMessage({ t: "target", key: key || null, full: !!full });
+  }
+
+  function renderTarget() {
+    const entry = target && rows.get(target.key);
+    ui.targetBar.hidden = !entry;
+    if (!entry) {
+      return;
+    }
+    if (!entry.hasBody) {
+      needed.add(target.key); // for the words next to the name
+      clearTimeout(needTimer);
+      needTimer = setTimeout(requestBodies, 60);
+    }
+    const name = nameOf(entry.item);
+    ui.targetGo.replaceChildren("↩ ", el("b", null, name), " ", snippetOf(entry));
+    ui.targetGo.title = t("replyingTo", name);
+    ui.targetBar.classList.toggle("full", target.full);
+    ui.targetBar.dataset.note = target.full ? t("withQuote") : "";
+  }
+
+  /** The line above a message that answers another one than the message right before it. */
+  function renderRefs() {
+    items.forEach((item, index) => {
+      const entry = rows.get(item.key);
+      const parent = entry.parent && entry.parent !== items[index - 1]?.key ? rows.get(entry.parent) : null;
+      entry.ref.hidden = !parent;
+      if (parent) {
+        entry.ref.replaceChildren("↩ ", el("b", null, nameOf(parent.item)), " ", snippetOf(parent));
+        entry.ref.title = t("repliedToTitle");
+        if (!parent.hasBody) {
+          needed.add(parent.item.key); // for the words next to the name
+          clearTimeout(needTimer);
+          needTimer = setTimeout(requestBodies, 60);
+        }
+      }
+    });
+  }
+
+  const sameAddr = (a, b) => a.email.toLowerCase() === b.email.toLowerCase();
+
+  function changeRecipients(change) {
+    const now = custom || reply;
+    const next = { to: [...now.to], cc: [...now.cc] };
+    change(next);
+    custom = next;
+    renderRecipients();
+    port.postMessage({ t: "recipients", custom });
+  }
+
+  /** Who the reply goes to, each with a cross; "+" adds someone of the conversation or a typed address. */
+  function renderRecipients() {
+    const now = custom || reply;
+    const all = [...now.to.map(a => [a, "to"]), ...now.cc.map(a => [a, "cc"])];
+    const nodes = [el("span", "tol", t("replyToLabel"))];
+    for (const [addr, kind] of all) {
+      const chip = el("span", "chip" + (kind === "cc" ? " copy" : "") + (all.length > 1 ? "" : " solo"));
+      chip.title = (kind === "cc" ? "Cc: " : "") + (addr.name ? `${addr.name} <${addr.email}>` : addr.email);
+      chip.append(el("span", null, addr.name || addr.email));
+      if (all.length > 1) {
+        const drop = el("button", "cx", "✕");
+        drop.type = "button";
+        drop.title = t("removeRecipient", addr.name || addr.email);
+        drop.setAttribute("aria-label", drop.title);
+        drop.addEventListener("click", () => changeRecipients(next => (next[kind] = next[kind].filter(a => !sameAddr(a, addr)))));
+        chip.append(drop);
+      }
+      nodes.push(chip);
+    }
+    const add = el("button", "cadd", "+");
+    add.type = "button";
+    add.title = t("addRecipient");
+    add.setAttribute("aria-label", add.title);
+    add.addEventListener("click", () => (ui.pick.hidden ? openPick() : (ui.pick.hidden = true)));
+    nodes.push(add);
+    if (custom) {
+      const reset = el("button", "link creset", t("resetRecipients"));
+      reset.type = "button";
+      reset.addEventListener("click", () => {
+        custom = null;
+        renderRecipients();
+        port.postMessage({ t: "recipients", custom: null });
+      });
+      nodes.push(reset);
+    }
+    ui.to.replaceChildren(...nodes);
+    ui.pick.hidden = true;
+  }
+
+  function openPick() {
+    const now = custom || reply;
+    const have = [...now.to, ...now.cc];
+    const nodes = [];
+    const add = addr => changeRecipients(next => next.to.push(addr));
+    for (const person of people.filter(p => !have.some(a => sameAddr(a, p)))) {
+      const option = el("button", "popt");
+      option.type = "button";
+      option.append(el("b", null, person.name || person.email), person.name ? ` ${person.email}` : "");
+      option.addEventListener("click", () => add(person));
+      nodes.push(option);
+    }
+    const field = el("input", "pin");
+    field.type = "text";
+    field.inputMode = "email";
+    field.placeholder = t("addAddress");
+    field.setAttribute("aria-label", t("addAddress"));
+    shield(field);
+    field.addEventListener("keydown", e => {
+      if (e.key === "Escape") {
+        ui.pick.hidden = true;
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const email = field.value.trim();
+        if (!/^[^\s<>@,;"]+@[^\s<>@,;"]+\.[^\s<>@,;"]+$/.test(email)) {
+          field.classList.add("bad");
+        } else if (!have.some(a => sameAddr(a, { email }))) {
+          add({ name: "", email });
+        } else {
+          ui.pick.hidden = true;
+        }
+      }
+    });
+    field.addEventListener("input", () => field.classList.remove("bad"));
+    nodes.push(field);
+    ui.pick.replaceChildren(...nodes);
+    ui.pick.hidden = false;
+    field.focus();
   }
 
   /** Links open in the browser (or a compose window), never inside the message pane. */
@@ -405,6 +771,8 @@
       const inner = el("div");
       appendLinked(inner, chunk.map(l => l.replace(/^\s*>\s?/, "")).join("\n"));
       quote.append(inner);
+      quote.title = t("quoteSourceTitle");
+      quote.addEventListener("click", event => onQuoteClick(event, inner, quote.closest(".row")));
       if (chunk.length > 3 || inner.textContent.length > 280) {
         // Folded to its last lines: those are what the text below answers.
         quote.classList.add("folded");
@@ -457,13 +825,26 @@
       quote.before(more);
     }
     content.addEventListener("click", onLinkClick);
+    content.addEventListener("click", event => {
+      const quote = event.target.closest?.("blockquote");
+      if (quote) {
+        onQuoteClick(event, quote, box.closest(".row"));
+      }
+    });
+    for (const quote of content.querySelectorAll("blockquote")) {
+      quote.title = t("quoteSourceTitle");
+    }
     root.append(own, base, content);
     textEl.append(box);
+    return content;
   }
 
   function fillBody(entry, body) {
     entry.hasBody = true;
     entry.big = !!body.big;
+    entry.parent = body.parent || "";
+    entry.content = entry.textEl;
+    entry.plain = null;
     watcher.unobserve(entry.row);
     entry.textEl.replaceChildren();
     entry.textEl.classList.remove("loading");
@@ -483,9 +864,12 @@
       });
       entry.textEl.append(note, load);
     } else if (body.html) {
-      fillHtml(entry.textEl, body);
+      entry.content = fillHtml(entry.textEl, body);
     } else {
       fillText(entry.textEl, body);
+    }
+    if (hit?.key === entry.item.key && !entry.big && Date.now() < hit.until) {
+      markHit(entry);
     }
     entry.attsEl.replaceChildren();
     for (const att of body.atts || []) {
@@ -519,6 +903,18 @@
     row.dataset.key = item.key;
     const bubble = el("div", "bubble");
     const author = el("div", "author");
+    const ref = el("button", "ref");
+    ref.type = "button";
+    ref.hidden = true;
+    ref.addEventListener("click", () => jumpTo(rows.get(item.key)?.parent));
+    const act = el("button", "act", "↩");
+    act.type = "button";
+    act.title = t("replyToThis");
+    act.setAttribute("aria-label", t("replyToThis"));
+    act.addEventListener("click", () => {
+      setTarget(item.key, true);
+      ui.input.focus();
+    });
     const textEl = el("div", "text loading", t("loading"));
     const attsEl = el("div", "atts");
     attsEl.hidden = true;
@@ -530,9 +926,9 @@
     dot.title = t("unread");
     const time = el("time");
     meta.append(open, dot, time);
-    bubble.append(author, textEl, attsEl, meta);
-    row.append(bubble);
-    return { row, bubble, author, textEl, attsEl, open, dot, time, item, hasBody: false };
+    bubble.append(author, ref, textEl, attsEl, meta);
+    row.append(bubble, act);
+    return { row, bubble, author, ref, act, textEl, attsEl, open, dot, time, item, hasBody: false, parent: "", content: null, plain: null };
   }
 
   function render(message) {
@@ -543,6 +939,7 @@
     const following = !first && (nearBottom() || stick?.key === items.at(-1).key);
     const known = new Set(items.map(i => i.key));
     items = message.items;
+    ({ target, reply, custom, people } = message);
     ui.wrap.hidden = false;
 
     // One address can stand for several senders (a shared mailbox, several agents
@@ -580,6 +977,7 @@
       entry.time.title = fullFmt.format(date);
       entry.dot.hidden = !item.unread || item.mine;
       entry.open.hidden = !!item.local;
+      entry.act.hidden = !!item.local;
       if (item.body && !entry.hasBody) {
         fillBody(entry, item.body);
       }
@@ -598,8 +996,13 @@
     ui.older.disabled = message.searching;
     ui.older.textContent = message.searching ? t("searching") : t("searchOlder");
     ui.older.title = t("searchOlderTitle");
-    ui.to.textContent = message.replyTo.length ? t("replyTo", message.replyTo.join(", ")) : "";
-    ui.to.title = ui.to.textContent;
+    renderRefs();
+    renderTarget();
+    const shown = JSON.stringify([reply, custom]);
+    if (ui.to.dataset.shown !== shown) {
+      ui.to.dataset.shown = shown;
+      renderRecipients();
+    }
 
     ui.from.replaceChildren(
       ...message.identities.map(identity => {
@@ -674,7 +1077,19 @@
       const entry = rows.get(message.key);
       if (entry && (!entry.hasBody || entry.big)) {
         fillBody(entry, message.body);
+        renderRefs();
+        renderTarget();
         applyStick();
+      }
+    } else if (message.t === "found") {
+      if (hit?.find === message.id) {
+        const needles = hit.needles;
+        hit = null;
+        if (message.key && rows.has(message.key)) {
+          jumpTo(message.key, needles);
+        } else {
+          showToast(t("quoteSourceNotFound"));
+        }
       }
     } else if (message.t === "sent") {
       sendDone(null);

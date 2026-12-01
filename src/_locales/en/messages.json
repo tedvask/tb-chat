@@ -41,9 +41,6 @@
   "editorTitle": {
     "message": "Open the reply in the full compose window"
   },
-  "replyTo": {
-    "message": "Reply to: $1"
-  },
   "loading": {
     "message": "Loading…"
   },
@@ -106,5 +103,47 @@
   },
   "quoteTitle": {
     "message": "Put the selected text into the reply as a quote"
+  },
+  "you": {
+    "message": "You"
+  },
+  "replyToThis": {
+    "message": "Reply to this message"
+  },
+  "replyingTo": {
+    "message": "The reply answers the message of $1 — click to go to it"
+  },
+  "withQuote": {
+    "message": "with the full quote"
+  },
+  "cancelTarget": {
+    "message": "Answer the latest message instead"
+  },
+  "repliedToTitle": {
+    "message": "Go to the message this one answers"
+  },
+  "quoteSourceTitle": {
+    "message": "Click to go to the quoted message"
+  },
+  "quoteSourceNotFound": {
+    "message": "The quoted text was not found in this conversation"
+  },
+  "replyToLabel": {
+    "message": "Reply to:"
+  },
+  "removeRecipient": {
+    "message": "Do not send to $1"
+  },
+  "addRecipient": {
+    "message": "Add a recipient"
+  },
+  "addAddress": {
+    "message": "Another address…"
+  },
+  "resetRecipients": {
+    "message": "Reset"
+  },
+  "noRecipients": {
+    "message": "no recipients"
   }
 }

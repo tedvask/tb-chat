@@ -129,3 +129,12 @@ test("text that is not flowed is left as it is", () => {
   const t = "Short line \nnext line\n  indented\n> quote \n> more";
   assert.equal(unflow(t), t);
 });
+
+test("a signature below the quote (Thunderbird's default place) goes together with the quote", () => {
+  const reply = "Then the twelfth.\n\nOn 01/12/2026 06:17, Anna wrote:\n> Colleagues, we have to pick a date.\n> The budget is three hundred.\n\n-- \nPeter, signature\n";
+  assert.equal(chatText(reply), "Then the twelfth.");
+  // the writer's signature above the quote, the quoted writer's below it, inside the quote
+  assert.equal(chatText("Fine.\n-- \nPeter\n\nOn Monday Anna wrote:\n> When?\n> -- \n> Anna\n"), "Fine.");
+  // a quote in the middle stays, the signature goes
+  assert.equal(chatText("> When?\nOn Thursday.\n\n-- \nPeter\n"), "> When?\nOn Thursday.");
+});

@@ -87,9 +87,14 @@ C3 = msg(ME, ANNA, "Re: Встреча в четверг", ago(hours=6), "<c3@ex
 BOT = "Report Bot <bot@agents.example>"
 ESUBJ = "Price watch — алерты"
 e_inbox, e_sent = [], []
+# For measuring: TBCHAT_HEAVY=<KB> hangs that much re-quoted history on every report (a bot that
+# quotes the whole conversation each time), TBCHAT_FLAT=1 makes every mail answer the first one.
+HEAVY = int(os.environ.get("TBCHAT_HEAVY", "0"))
+FLAT = bool(os.environ.get("TBCHAT_FLAT"))
+HISTORY = "\nOn Mon, Peter wrote:\n" + "".join("> строка %d прежней переписки, которую бот цитирует целиком в каждом письме\n" % n for n in range(HEAVY * 1024 // 130)) if HEAVY else ""
 for i in range(120):
     when = ago(hours=2 * (120 - i))
-    refs = [] if i == 0 else ["<e0@agents.example>"] + (["<e%d@agents.example>" % (i - 1)] if i > 1 else [])
+    refs = [] if i == 0 else ["<e0@agents.example>"] + (["<e%d@agents.example>" % (i - 1)] if i > 1 and not FLAT else [])
     if i and i % 9 == 0:
         m = msg(ME, BOT, "Re: [EXT] RE: " + ESUBJ, when, "<e%d@agents.example>" % i, refs=refs,
                 text="Принял, алерт %d посмотрел.\n\nOn Mon, the bot wrote:\n> Алерт %d\n" % (i, i - 1))
@@ -100,7 +105,7 @@ for i in range(120):
             # like the real bot: long plain-text reports; TBCHAT_BIG=<MB> hangs a big attachment on one of them
             big = int(os.environ.get("TBCHAT_BIG", "2"))
             m = msg(BOT, ME, "[EXT] RE: " + ESUBJ, when, "<e%d@agents.example>" % i, refs=refs,
-                    text="Алерт %d: отчёт\n" % i + "".join("строка %d отчёта по алерту %d, показатель %d\n" % (k, i, k * i) for k in range(1, 40 + i % 50)),
+                    text="Алерт %d: отчёт\n" % i + "".join("строка %d отчёта по алерту %d, показатель %d\n" % (k, i, k * i) for k in range(1, 40 + i % 50)) + HISTORY,
                     attach=("dump.zip", os.urandom(big << 20)) if big and i == 115 else None)
         else:
             m = msg(BOT, ME, ("[EXT] RE: " if i else "[EXT] ") + ESUBJ, when, "<e%d@agents.example>" % i, refs=refs,
@@ -186,6 +191,26 @@ J5 = msg(f"Alpha Agent <{TEAM}>", ME, "Re: Статус по релизу", ago(
 for m in (J1, J2, J3, J4, J5):
     m.seen = True
 
+# A group conversation: replies that answer an earlier message than the one right before,
+# quotes taken from earlier messages, several recipients.
+CLARA = "Clara Jones <clara@corp.example>"
+DAN = "Dan Brown <dan@corp.example>"
+KSUBJ = "Дата запуска"
+k = [f"<k{i}@example.test>" for i in range(6)]
+K1 = msg(ANNA, f"{ME}, {BORIS}, {CLARA}", KSUBJ, ago(hours=12), k[1], cc=DAN,
+         text="Коллеги, нужно выбрать дату запуска.\nВарианты: пятое декабря или двенадцатое декабря.\nБюджет на рекламу пока триста тысяч.\n")
+K2 = msg(BORIS, f"{ANNA}, {ME}, {CLARA}", "Re: " + KSUBJ, ago(hours=11), k[2], cc=DAN, refs=[k[1]],
+         html="<div>Я за двенадцатое декабря.</div><div>Причина простая: склад будет готов только к десятому числу.</div><div>По бюджету вопросов нет.</div>")
+K3 = msg(CLARA, f"{ANNA}, {ME}, {BORIS}", "Re: " + KSUBJ, ago(hours=10), k[3], cc=DAN, refs=[k[1]],
+         text="Мне подходят обе даты.\n")
+K4 = msg(ANNA, f"{ME}, {BORIS}, {CLARA}", "Re: " + KSUBJ, ago(hours=9), k[4], cc=DAN, refs=[k[1], k[2]],
+         html='<blockquote type="cite">склад будет готов только к десятому числу</blockquote><div>А раньше никак нельзя?</div>'
+              '<blockquote type="cite">этого текста нет ни в одном письме переписки</blockquote><div>И ещё вопрос.</div>')
+K5 = msg(BORIS, f"{ANNA}, {ME}, {CLARA}", "Re: " + KSUBJ, ago(hours=8), k[5], cc=DAN, refs=[k[1], k[2], k[4]],
+         text="> Бюджет на рекламу пока триста тысяч.\n\nМожет не хватить, давайте обсудим.\n")
+for m in (K1, K2, K3, K4, K5):
+    m.seen = True
+
 os.makedirs(SPOOL, exist_ok=True)
 with open(os.path.join(SPOOL, "a6.eml"), "wb") as f:
     f.write(A6.as_bytes())
@@ -194,7 +219,7 @@ acct = os.path.join(PROFILE, "Mail", "127.0.0.1")
 local = os.path.join(PROFILE, "Mail", "Local Folders")
 os.makedirs(acct, exist_ok=True)
 os.makedirs(local, exist_ok=True)
-mbox(os.path.join(acct, "Inbox"), [A1, X1, A3, N1, A4, C1, C2, H1, R1, G1, G3, I1, J2, J3, J4, J5] + e_inbox)
+mbox(os.path.join(acct, "Inbox"), [A1, X1, A3, N1, A4, C1, C2, H1, R1, G1, G3, I1, J2, J3, J4, J5, K1, K2, K3, K4, K5] + e_inbox)
 mbox(os.path.join(acct, "Sent"), [A2, A5, C3, H2, R2, G2, I2, J1] + e_sent)
 work = os.path.join(PROFILE, "Mail", "localhost")
 os.makedirs(work, exist_ok=True)

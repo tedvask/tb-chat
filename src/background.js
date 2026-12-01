@@ -29,13 +29,14 @@ const MAX_INLINE_IMAGE = 2 * 1024 * 1024;
 // Getting the text of a message makes Thunderbird parse all of it, attachments
 // included, on its main thread (about 0.1 s per megabyte): above this size only on request.
 const BIG_MESSAGE = 1.5 * 1024 * 1024;
-const CACHE_VERSION = 6; // bump when the way bodies are prepared changes
+const CACHE_VERSION = 7; // bump when the way bodies are prepared changes
 const SKIP_FOLDERS = ["trash", "junk", "drafts", "templates", "outbox"];
 
 const metaCache = new Map(); // message id -> { refs, replyTo } | null (unreadable)
 const bodyCache = new Map(); // message id -> body for a bubble
 const addrCache = new Map(); // header string -> [{ name, email }]
 const drafts = new Map(); // conversation key -> unsent quick-reply text
+const replyState = new Map(); // conversation key -> { target, custom }: the message picked to answer, recipients changed by hand
 const outgoing = new Map(); // compose tab id -> details captured right before sending
 const localSent = new Map(); // subject key -> replies sent in this session, until their copy shows up in a folder
 const seeds = new Map(); // tab id -> messages of the thread that was just clicked
@@ -271,7 +272,10 @@ async function queryFolder(info) {
   return out;
 }
 
-/** References and Reply-To of a message. Reads the message itself, so only used for the displayed one. */
+/**
+ * References, Reply-To and the answered message of a message. Reads the message
+ * itself, so only used where the message is being read anyway.
+ */
 async function metaOf(msg) {
   if (metaCache.has(msg.id)) {
     return metaCache.get(msg.id);
@@ -280,7 +284,8 @@ async function metaOf(msg) {
   try {
     const h = await browser.messages.getHeaders(msg.id);
     const refs = [...parseMessageIds((h.references || []).join(" ")), ...parseMessageIds((h["in-reply-to"] || []).join(" "))];
-    meta = { refs: [...new Set(refs)], replyTo: h["reply-to"] || [] };
+    const answered = parseMessageIds((h["in-reply-to"] || []).join(" "))[0] || parseMessageIds((h.references || []).join(" ")).at(-1);
+    meta = { refs: [...new Set(refs)], replyTo: h["reply-to"] || [], parent: answered || "" };
   } catch (e) {
     console.warn("tb-chat: cannot read headers of", msg.id, e);
   }
@@ -454,6 +459,8 @@ async function bodyOf(msg, force = false) {
   body.atts = attachments
     .filter(a => !inline.has(a.partName))
     .map(a => ({ name: a.name, size: a.size, partName: a.partName }));
+  // Which message this one answers (shown above the bubble unless it is the one right before).
+  body.parent = body.failed ? "" : (await metaOf(msg))?.parent || "";
   note("body", performance.now() - started, `${Math.round(msg.size / 1024)} KB`);
   if (body.failed) {
     return body; // a failed read (offline) is worth retrying next time
@@ -476,7 +483,7 @@ function uniqueAddrs(list, exclude = new Set()) {
 
 const formatAddr = a => (a.name ? `${a.name} <${a.email}>` : a.email);
 
-/** Who a reply to the newest message goes to (reply-all). */
+/** Who a reply to this message goes to (reply-all). */
 async function replyTargets(last, me) {
   const author = await parseAddrs(last.author);
   const to = await parseAddrs(last.recipients || []);
@@ -548,7 +555,18 @@ async function render(session) {
   }
 
   const me = await myEmails();
-  const reply = await replyTargets(members.at(-1).msg, me);
+  // A reply answers the newest message unless another one was picked in the chat.
+  if (session.target && !members.some(e => e.msg.headerMessageId === session.target.key)) {
+    session.target = null;
+    session.custom = null;
+  }
+  const answered = (session.target && members.find(e => e.msg.headerMessageId === session.target.key)) || members.at(-1);
+  const reply = await replyTargets(answered.msg, me);
+  // Everyone who took part, latest first: who can be added to a reply in the chat.
+  const people = uniqueAddrs(
+    (await Promise.all([...members].reverse().map(({ msg: m }) => parseAddrs([m.author, ...(m.recipients || []), ...(m.ccList || [])])))).flat(),
+    me
+  ).slice(0, 60);
   const identityId = fromChoice.get(session.key) || (await pickIdentity(msg, members));
   if (session.state === null) {
     // First showing: have the text of what will be on screen ready, so the
@@ -582,10 +600,10 @@ async function render(session) {
       unread: false,
       current: false,
       local: true,
-      body: { text: l.text, atts: [] },
+      body: { text: l.text, atts: [], parent: l.parent || "" },
     });
   }
-  const state = JSON.stringify([items.map(i => [i.key, i.unread]), reply, identityId, incomplete, session.searching, hidden]);
+  const state = JSON.stringify([items.map(i => [i.key, i.unread]), reply, identityId, incomplete, session.searching, hidden, session.target, session.custom, people.length]);
   if (gen !== session.gen || state === session.state) {
     return;
   }
@@ -595,7 +613,10 @@ async function render(session) {
   post(session, {
     t: "thread",
     items,
-    replyTo: [...reply.to, ...reply.cc].map(a => a.name || a.email),
+    reply,
+    custom: session.custom || null,
+    target: session.target || null,
+    people,
     from: identityId || "",
     identities: (await myIdentities()).map(i => ({ id: i.id, label: i.label })),
     draft: drafts.get(session.key) || "",
@@ -655,25 +676,114 @@ async function pumpBodies(session) {
   session.loading--;
 }
 
+/** Recipients as they come from the chat: only well-formed ones, each address once. */
+function cleanAddrs(list) {
+  const ok = (Array.isArray(list) ? list : [])
+    .filter(a => a && typeof a.email === "string" && /^[^\s<>@,;"]+@[^\s<>@,;"]+$/.test(a.email))
+    .map(a => ({ name: typeof a.name === "string" ? a.name.replace(/[<>"\r\n]/g, " ").trim().slice(0, 120) : "", email: a.email }));
+  return uniqueAddrs(ok);
+}
+
+const BLOCK_TAGS = "br, div, p, li, tr, td, th, h1, h2, h3, h4, h5, h6, pre, table, ul, ol";
+const ownTexts = new WeakMap(); // body -> its text without the quotes, white space collapsed
+
+/** What the writer of a message wrote himself: the text of its bubble without what it quotes. */
+function ownText(body) {
+  let text = ownTexts.get(body);
+  if (text === undefined) {
+    if (body.html) {
+      const doc = new DOMParser().parseFromString(body.html, "text/html");
+      doc.querySelectorAll("blockquote").forEach(n => n.remove());
+      doc.body.querySelectorAll(BLOCK_TAGS).forEach(n => {
+        n.before(" ");
+        n.after(" ");
+      });
+      text = doc.body.textContent;
+    } else {
+      text = (body.text || "")
+        .split("\n")
+        .filter(line => !/^\s*>/.test(line))
+        .join("\n");
+    }
+    text = text.replace(/\s+/g, " ").trim();
+    ownTexts.set(body, text);
+  }
+  return text;
+}
+
+/**
+ * The earlier message of the conversation that a quote was taken from: the one
+ * that says these lines itself. The answered message is tried first, then the
+ * others from the nearest back; reading them is what takes time, hence the limits.
+ */
+async function findQuoted(session, key, needles) {
+  const thread = session.thread;
+  const at = thread.findIndex(e => e.msg.headerMessageId === key);
+  needles = (Array.isArray(needles) ? needles : []).filter(n => typeof n === "string" && n.length > 1).slice(0, 8);
+  if (at < 1 || !needles.length) {
+    return null;
+  }
+  const started = Date.now();
+  const parent = thread.findIndex(e => e.msg.headerMessageId === bodyCache.get(thread[at].msg.id)?.parent);
+  const order = parent >= 0 && parent < at ? [parent] : [];
+  for (let i = at - 1; i >= 0; i--) {
+    if (i !== parent) {
+      order.push(i);
+    }
+  }
+  let best = null;
+  let read = 0;
+  for (const i of order) {
+    if (session.closed || read >= 150 || Date.now() - started > 4000) {
+      break;
+    }
+    read++;
+    const text = ownText(await bodyOf(thread[i].msg));
+    const score = needles.reduce((sum, needle) => sum + (text.includes(needle) ? needle.length : 0), 0);
+    if (score > (best?.score || 0)) {
+      best = { key: thread[i].msg.headerMessageId, score };
+    }
+    if (text.includes(needles[0])) {
+      break; // the longest line is there: this is the one
+    }
+  }
+  note("find", Date.now() - started, `${read} read`);
+  return best?.key || null;
+}
+
+/** The message a reply from the chat answers, and whether it is quoted in full. */
+function answeredBy(session) {
+  const picked = session.target && session.thread.find(e => e.msg.headerMessageId === session.target.key);
+  return { msg: (picked || session.thread.at(-1)).msg, full: !!picked && session.target.full };
+}
+
 async function sendReply(session, text) {
-  const last = session.thread.at(-1).msg;
-  const tab = await browser.compose.beginReply(last.id, "replyToSender", {
-    to: session.reply.to.map(formatAddr),
-    cc: session.reply.cc.map(formatAddr),
+  const { msg: answered, full } = answeredBy(session);
+  const { to, cc } = session.custom || session.reply;
+  if (!to.length && !cc.length) {
+    throw new Error(browser.i18n.getMessage("noRecipients"));
+  }
+  const tab = await browser.compose.beginReply(answered.id, "replyToSender", {
+    to: to.map(formatAddr),
+    cc: cc.map(formatAddr),
     ...(session.identityId ? { identityId: session.identityId } : {}),
   });
   // If anything fails from here on, the compose window stays open with the text in it.
   const details = await browser.compose.getComposeDetails(tab.id);
   // A chat reply carries the text only: the quoted message (and its "X wrote:"
   // line) that Thunderbird puts into every reply is taken out, the signature stays.
+  // Only a reply to a message picked as a whole keeps Thunderbird's quote of it, below the text.
   if (details.isPlainText) {
     const old = details.plainTextBody || "";
     const at = old.lastIndexOf("\n-- \n");
     const signature = at >= 0 && !/^>/m.test(old.slice(at)) ? old.slice(at) : "";
-    await browser.compose.setComposeDetails(tab.id, { plainTextBody: text + (signature ? `\n${signature}` : "") });
+    const rest = full ? `\n\n${old.replace(/^\s+/, "")}` : signature ? `\n${signature}` : "";
+    await browser.compose.setComposeDetails(tab.id, { plainTextBody: text + rest });
   } else {
     const doc = new DOMParser().parseFromString(details.body || "", "text/html");
-    doc.querySelectorAll(".moz-cite-prefix, #rwhHeaders, blockquote[type='cite']").forEach(n => n.remove());
+    if (!full) {
+      doc.querySelectorAll(".moz-cite-prefix, #rwhHeaders, blockquote[type='cite']").forEach(n => n.remove());
+    }
     const blank = n => (n.nodeType === 3 ? !n.textContent.trim() : n.nodeType !== 1 || n.tagName === "BR" || (!n.textContent.trim() && !n.querySelector("img")));
     while (doc.body.firstChild && blank(doc.body.firstChild)) {
       doc.body.firstChild.remove();
@@ -703,6 +813,9 @@ async function sendReply(session, text) {
         div.append(doc.createElement("br"));
       }
       nodes.push(div);
+    }
+    if (full) {
+      nodes.push(doc.createElement("br")); // a line between the reply and the quoted message
     }
     doc.body.prepend(...nodes);
     await browser.compose.setComposeDetails(tab.id, { body: `<!DOCTYPE html>${doc.documentElement.outerHTML}` });
@@ -744,6 +857,7 @@ async function start(session) {
   session.subject = baseSubject(msg.subject);
   session.query = stripSubjectPrefixes(msg.subject);
   session.key = `${msg.folder.accountId}|${session.subject}`;
+  Object.assign(session, replyState.get(session.key) || { target: null, custom: null });
   session.members = new Map([[msg.id, msg]]);
   session.people = new Set(await peopleOf(msg, me));
 
@@ -811,6 +925,23 @@ async function onPortMessage(session, m) {
   } else if (m.t === "from") {
     fromChoice.set(session.key, m.identityId);
     session.identityId = m.identityId;
+  } else if (m.t === "target" || m.t === "recipients") {
+    if (m.t === "target") {
+      // Another message to answer: its own recipients, whatever was changed by hand before.
+      session.target = m.key && session.thread.some(e => e.msg.headerMessageId === m.key) ? { key: m.key, full: !!m.full } : null;
+      session.custom = null;
+    } else {
+      session.custom = m.custom ? { to: cleanAddrs(m.custom.to), cc: cleanAddrs(m.custom.cc) } : null;
+    }
+    if (session.target || session.custom) {
+      remember(replyState, session.key, { target: session.target, custom: session.custom }, 200);
+    } else {
+      replyState.delete(session.key);
+    }
+    await enqueue(session, () => render(session));
+  } else if (m.t === "find") {
+    const key = await findQuoted(session, m.key, m.needles);
+    post(session, { t: "found", id: m.id, key });
   } else if (m.t === "draft") {
     if (m.text) {
       drafts.set(session.key, m.text);
@@ -832,12 +963,18 @@ async function onPortMessage(session, m) {
     try {
       await sendReply(session, m.text);
       drafts.delete(session.key);
+      replyState.delete(session.key);
+      session.target = session.custom = null;
       post(session, { t: "sent" });
+      scheduleRender(session);
     } catch (e) {
       post(session, { t: "sendError", error: String(e?.message || e) });
     }
   } else if (m.t === "compose") {
-    await browser.compose.beginReply(session.thread.at(-1).msg.id, "replyToAll", session.identityId ? { identityId: session.identityId } : {});
+    await browser.compose.beginReply(answeredBy(session).msg.id, "replyToAll", {
+      ...(session.identityId ? { identityId: session.identityId } : {}),
+      ...(session.custom ? { to: session.custom.to.map(formatAddr), cc: session.custom.cc.map(formatAddr) } : {}),
+    });
   } else if (m.t === "link") {
     if (/^https?:\/\//i.test(m.url)) {
       await browser.windows.openDefaultBrowser(m.url);
@@ -887,7 +1024,7 @@ browser.runtime.onConnect.addListener(port => {
 });
 
 // For poking around from the add-on's debugging console.
-globalThis.tbChat = { sessions, localSent, metaCache, bodyCache, seeds, diag };
+globalThis.tbChat = { sessions, localSent, metaCache, bodyCache, seeds, diag, findQuoted };
 
 // --- Live updates -----------------------------------------------------------
 
@@ -959,12 +1096,19 @@ browser.compose.onAfterSend.addListener(async (tab, info) => {
       text = await browser.messengerUtilities.convertToPlainText(prepareHtml(details.body, {}).html);
     }
     const from = (await parseAddrs(details.from))[0] || { name: "", email: "" };
+    let parent = "";
+    try {
+      parent = details.relatedMessageId ? (await browser.messages.get(details.relatedMessageId)).headerMessageId || "" : "";
+    } catch {
+      // The answered message is gone: no "in reply to" line then.
+    }
     const list = localSent.get(subject) || [];
     list.push({
       mid: info.headerMessageId.replace(/^<|>$/g, ""),
       date: Date.now(),
       text: chatText(text, { forward: isForward(details.subject) }),
       from,
+      parent,
     });
     localSent.set(subject, list);
   }

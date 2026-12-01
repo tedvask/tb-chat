@@ -159,6 +159,13 @@ export function chatText(text, { forward = false } = {}) {
       lines = lines.slice(0, cut);
     }
 
+    // A signature at the very end, below the quote (where Thunderbird puts it by
+    // default): it goes first, or the quote above it would not count as trailing.
+    const lastSig = lines.findLastIndex(l => /^--\s?$/.test(l));
+    if (lastSig > 0 && !lines.slice(lastSig).some(isQuoted) && lines.slice(0, lastSig).some(l => !isBlank(l))) {
+      lines = lines.slice(0, lastSig);
+    }
+
     // Trailing block of quoted lines.
     let end = lines.length;
     while (end > 0 && (isBlank(lines[end - 1]) || isQuoted(lines[end - 1]))) {

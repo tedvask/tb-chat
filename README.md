@@ -40,6 +40,16 @@ access" permission and nothing tied to Thunderbird internals.
   "Quote", which puts it into the reply as `> ` lines; such lines are sent as a
   real quote. It is sent from the account the conversation is in
   (the address last written from or to); the "From" box changes that.
+- The arrow next to a message makes the reply answer that message instead of
+  the newest one: it goes to the people on that message and quotes all of it
+  below the text. (A reply with a "Quote" piece answers the message the piece
+  is from.) The recipients are listed above the reply box: a cross takes one
+  off, "+" adds someone else of the conversation or a typed address.
+- A message that answers another one than the message right above it says so
+  in a line above its text; a click on the line goes to the answered message.
+  A click on a quote goes to the earlier message the quoted words are from and
+  lights them up there (the message is looked for by its text, the nearest
+  earlier messages first).
 - Collapsed threads: for a collapsed thread Thunderbird shows its own summary
   page, which an add-on cannot change. Best is to set
   `mail.operate_on_msgs_in_collapsed_threads` to `false` (Settings > General >

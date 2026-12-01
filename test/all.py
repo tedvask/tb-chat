@@ -152,6 +152,7 @@ check("quote: selecting text in a message offers 'Quote', which puts it into the
 raw = quick_reply(r["input"] + "Понял, жду.")
 body = decoded(raw)
 check("quote: the mail carries a real quote, not a typed '>'", "> Тесты ещё идут." in body and " > Тесты" not in body and "Понял, жду." in body, body[-300:])
+check("quote: the reply answers the message the piece was taken from", "In-Reply-To: <j3@agents.example>" in raw, [l for l in raw.split("\r\n") if l.startswith("In-Reply-To")])
 check("quote: sent as plain text with the quote mark at the start of the line", "\n> Тесты ещё идут.\r\nПонял, жду." in body.replace("\r\n>", "\n>") and "text/html" not in raw, body[-300:])
 time.sleep(4)
 info = tb.js("""const row = [...chatRoot().querySelectorAll(".row")].at(-1);
@@ -203,6 +204,109 @@ check("HTML bubble: the reply was sent as plain text + HTML and is shown from it
       "multipart/alternative" in raw and r["html"] and not r["local"] and r["kids"] == 3 and r["source"], (r, [l for l in raw.split("\r\n") if l.startswith("Content-Type")]))
 check("HTML bubble: one empty line between the paragraphs, no line breaks from the HTML source",
       r["html"] and 0.9 < r["gap"] < 1.2 and r["asSent"] == r["joined"], r)
+
+# A group conversation: which message a message answers, quotes that lead to their source,
+# a reply to a picked message, recipients chosen in the chat
+tb.select("k5@example.test"); tb.chat(); time.sleep(1); c = tb.chat()
+check("answers: a line above a message that answers an earlier one, none when it answers the one right before",
+      c and [bool(r["ref"]) for r in c["rows"]] == [False, False, True, True, False] and c["rows"][2]["ref"].startswith("↩ Анна Петрова Коллеги, нужно")
+      and c["rows"][3]["ref"].startswith("↩ Boris Smith Я за двенадцатое"), c and [r["ref"] for r in c["rows"]])
+check("recipients: everyone on the newest message, its sender first", c["to"] == "Reply to: Boris Smith, Анна Петрова, Clara Jones, Dan Brown" and c["target"] is None, (c["to"], c["target"]))
+r = tb.js("""
+  const root = chatRoot(), rows = [...root.querySelectorAll(".row")], win = msgBrowser().contentWindow;
+  rows[3].querySelector(".ref").click(); await sleep(300);
+  const box = rows[1].getBoundingClientRect();
+  return { flash: rows.map(r => r.hasAttribute("data-flash")), inView: box.top >= 0 && box.bottom <= win.innerHeight };""")
+check("answers: a click on the line goes to the answered message and makes it stand out", r["flash"] == [False, True, False, False, False] and r["inView"], r)
+r = tb.js("""
+  const root = chatRoot(), rows = [...root.querySelectorAll(".row")];
+  const inner = i => rows[i].querySelector(".html").openOrClosedShadowRoot.querySelector(".m");
+  const quotes = inner(3).querySelectorAll("blockquote"), before = inner(1).textContent;
+  await sleep(2400);
+  quotes[0].click(); await sleep(700);
+  const out = { marks: [...inner(1).querySelectorAll("mark.hit")].map(x => x.textContent), flash: rows.map(r => r.hasAttribute("data-flash")), toast0: !root.querySelector(".toast").hidden };
+  await sleep(3600);
+  out.left = inner(1).querySelectorAll("mark").length; out.same = inner(1).textContent == before && inner(1).querySelectorAll("div").length == 3;
+  quotes[1].click(); await sleep(700);
+  out.toast = root.querySelector(".toast").hidden ? "" : root.querySelector(".toast").textContent;
+  out.flash2 = rows.some(r => r.hasAttribute("data-flash"));
+  rows[4].querySelector(".quote").click(); await sleep(700);
+  out.plain = [...rows[0].querySelectorAll("mark.hit")].map(x => x.textContent); out.flash3 = rows.map(r => r.hasAttribute("data-flash"));
+  return out;""")
+check("quotes: a click on a quote goes to the message the words are from and lights them up there",
+      r["marks"] == ["склад будет готов только к десятому числу"] and r["flash"] == [False, True, False, False, False] and not r["toast0"], r)
+check("quotes: the highlight goes away and leaves the message as it was", r["left"] == 0 and r["same"], r)
+check("quotes: words that no message of the conversation says: a note, nothing moves", r["toast"].startswith("The quoted text was not found") and not r["flash2"], r)
+check("quotes: the same for a quote in a plain-text message", r["plain"] == ["Бюджет на рекламу пока триста тысяч."] and r["flash3"][0], r)
+
+r = tb.js("""
+  const root = chatRoot(), chips = () => [...root.querySelectorAll(".to .chip")];
+  const drop = name => chips().find(c => c.textContent.startsWith(name)).querySelector(".cx").click();
+  drop("Dan Brown"); await sleep(400); drop("Clara Jones"); await sleep(400);
+  const out = { left: chips().map(c => c.querySelector("span").textContent), reset: !!root.querySelector(".creset") };
+  root.querySelector(".cadd").click(); await sleep(200);
+  out.options = [...root.querySelectorAll(".pick .popt")].map(o => o.textContent);
+  [...root.querySelectorAll(".pick .popt")].find(o => o.textContent.startsWith("Clara")).click(); await sleep(400);
+  root.querySelector(".cadd").click(); await sleep(200);
+  const field = root.querySelector(".pick .pin");
+  const enter = () => field.dispatchEvent(new (msgBrowser().contentWindow.KeyboardEvent)("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  field.value = "not an address"; enter(); out.bad = field.classList.contains("bad") && !root.querySelector(".pick").hidden;
+  field.value = "eve@new.example"; enter(); await sleep(400);
+  out.chips = chips().map(c => (c.classList.contains("copy") ? "cc " : "") + c.querySelector("span").textContent); out.closed = root.querySelector(".pick").hidden;
+  return out;""")
+check("recipients: a cross takes a recipient off the reply", r["left"] == ["Boris Smith", "Анна Петрова"] and r["reset"], r)
+check("recipients: '+' offers the others of the conversation and takes a typed address",
+      r["options"] == ["Clara Jones clara@corp.example", "Dan Brown dan@corp.example"] and r["bad"] and r["closed"]
+      and r["chips"] == ["Boris Smith", "Clara Jones", "eve@new.example", "cc Анна Петрова"], r)
+def rcpt(raw):
+    return sorted(_re.findall(r"<([^>]+)>", next((l for l in raw.split("\r\n") if l.startswith("X-Test-Rcpt:")), "")))
+raw = quick_reply("Отвечаю не всем.")
+check("recipients: the reply goes to the chosen ones only, and answers the newest message",
+      rcpt(raw) == ["anna@example.test", "boris@corp.example", "clara@corp.example", "eve@new.example"] and "In-Reply-To: <k5@example.test>" in raw and "dan@corp.example" not in raw,
+      (rcpt(raw), [l for l in raw.split("\r\n") if l.startswith(("To:", "Cc:", "In-Reply-To"))]))
+time.sleep(4)
+
+# the arrow next to a message: the reply answers that message and quotes all of it
+tb.js("""const root = chatRoot(); root.querySelectorAll(".row")[1].querySelector(".act").click(); await sleep(600);""")
+c = tb.chat()
+check("reply to a message: the arrow next to it makes the reply answer it, with the recipients of that message",
+      c and (c["target"] or "").startswith("↩ Boris Smith Я за двенадцатое") and c["to"] == "Reply to: Boris Smith, Анна Петрова, Clara Jones, Dan Brown", c and (c["target"], c["to"]))
+tb.select("j5@agents.example"); tb.chat(); tb.select("k5@example.test"); tb.chat(); time.sleep(0.5); c = tb.chat()
+check("reply to a message: the choice is still there after looking at another conversation", c and (c["target"] or "").startswith("↩ Boris Smith"), c and c["target"])
+r = tb.js("""
+  const root = chatRoot();
+  root.querySelector(".tx").click(); await sleep(500);
+  const cancelled = root.querySelector(".target").hidden;
+  root.querySelectorAll(".row")[0].querySelector(".act").click(); await sleep(600);
+  return { cancelled, note: root.querySelector(".target").dataset.note, full: root.querySelector(".target").classList.contains("full") };""")
+c = tb.chat()
+check("reply to a message: the cross goes back to the newest message; another message can be picked",
+      r["cancelled"] and r["full"] and r["note"] == "with the full quote" and (c["target"] or "").startswith("↩ Анна Петрова Коллеги") and c["to"] == "Reply to: Анна Петрова, Boris Smith, Clara Jones, Dan Brown", (r, c["target"], c["to"]))
+raw = quick_reply("Тогда двенадцатое.")
+body = decoded(raw)
+check("reply to a message: the mail answers that message and quotes all of it below the text",
+      "In-Reply-To: <k1@example.test>" in raw and "Тогда двенадцатое." in body and "> Бюджет на рекламу пока триста тысяч." in body
+      and body.index("Тогда двенадцатое.") < body.index("> Коллеги, нужно выбрать дату запуска.") and rcpt(raw) == ["anna@example.test", "boris@corp.example", "clara@corp.example", "dan@corp.example"],
+      (rcpt(raw), [l for l in raw.split("\r\n") if l.startswith("In-Reply-To")], body[-500:]))
+c = tb.chat(wait=False)
+check("reply to a message: shown at once with what it answers", c and c["rows"][-1]["ref"].startswith("↩ Анна Петрова Коллеги") and c["rows"][-1]["text"] == "Тогда двенадцатое.", c and c["rows"][-1])
+time.sleep(4)
+c = tb.chat()
+last = c["rows"][-1]
+check("reply to a message: the copy from Sent shows what it answers and the text without the quote; the choice is gone",
+      last["ref"].startswith("↩ Анна Петрова Коллеги") and last["text"] == "Тогда двенадцатое." and "local" not in last["cls"] and c["target"] is None and len(c["rows"]) == 7, (last, c["target"], len(c["rows"])))
+# the same when the account sends plain text + HTML: the bubble is made from the HTML part
+tb.js('Services.prefs.setIntPref("mail.default_send_format", 3);')
+tb.js("""const root = chatRoot(); root.querySelectorAll(".row")[1].querySelector(".act").click(); await sleep(600);""")
+raw = quick_reply("Склад подождёт.\n\nВторой абзац ответа.")
+tb.js('Services.prefs.clearUserPref("mail.default_send_format");')
+time.sleep(4)
+c = tb.chat()
+last = c["rows"][-1]
+check("reply to a message: as plain text + HTML it carries the quote in both parts and shows without it",
+      "multipart/alternative" in raw and "In-Reply-To: <k2@example.test>" in raw and raw.count("склад будет готов только к десятому") >= 2 and "blockquote" in raw
+      and last["html"] and last["text"] == "Склад подождёт.\nВторой абзац ответа." and last["ref"].startswith("↩ Boris Smith Я за двенадцатое"),
+      (last, [l for l in raw.split("\r\n") if l.startswith(("In-Reply-To", "Content-Type"))], raw.count("склад будет готов только к десятому")))
 
 # "Open in standard view" on a bubble: a tab with the plain message
 tb.select("a4@example.test"); tb.chat()

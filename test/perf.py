@@ -47,6 +47,9 @@ phase("open the 120-message thread 10x (+10 small)", opens)
 phase("scroll through it (60 screens)", scroll)
 phase("30 s idle, conversation on screen", idle)
 print("memory, private MB: parent %d | add-on process %s" % (mem(PID), mem(ext) if ext else "-"))
+# What is left once Thunderbird has cleaned up (the figure above includes garbage not collected yet).
+tb.js("""await new Promise(res => Cc["@mozilla.org/memory-reporter-manager;1"].getService(Ci.nsIMemoryReporterManager).minimizeMemoryUsage(res)); await sleep(1500);""", timeout=120000)
+print("  after a forced clean-up:  parent %d | add-on process %s" % (mem(PID), mem(ext) if ext else "-"))
 if mode == "with":
     print("add-on's own JS/DOM memory by Thunderbird's memory reporters:", tb.js("""
       const host = WebExtensionPolicy.getByID(arguments[0]).mozExtensionHostname;

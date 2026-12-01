@@ -91,6 +91,7 @@ class TB:
               return {
                 cls: r.className.replace("row", "").trim(),
                 author: r.querySelector(".author").hidden ? "" : r.querySelector(".author").textContent,
+                ref: r.querySelector(".ref").hidden ? "" : r.querySelector(".ref").textContent,
                 loaded: !r.querySelector(".text.loading"),
                 html: !!html,
                 paper: !!inner && inner.classList.contains("paper"),
@@ -104,7 +105,8 @@ class TB:
             if (!rows.length || rows.some(r => r.visible && !r.loaded)) return null;
             return {
               count: root.querySelector(".count").textContent,
-              to: root.querySelector(".to").textContent,
+              to: (root.querySelector(".tol")?.textContent || "") + " " + [...root.querySelectorAll(".to .chip > span")].map(s => s.textContent).join(", "),
+              target: root.querySelector(".target").hidden ? null : root.querySelector(".tgo").textContent,
               err: root.querySelector(".err").textContent,
               input: root.querySelector("textarea").value,
               from: (() => { const f = root.querySelector(".from"); return f.hidden ? null : f.selectedOptions[0]?.textContent; })(),

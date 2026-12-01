@@ -41,9 +41,6 @@
   "editorTitle": {
     "message": "Открыть ответ в обычном окне письма"
   },
-  "replyTo": {
-    "message": "Ответ получат: $1"
-  },
   "loading": {
     "message": "Загрузка…"
   },
@@ -106,5 +103,47 @@
   },
   "quoteTitle": {
     "message": "Вставить выделенный текст в ответ как цитату"
+  },
+  "you": {
+    "message": "Вы"
+  },
+  "replyToThis": {
+    "message": "Ответить на это письмо"
+  },
+  "replyingTo": {
+    "message": "Ответ на письмо: $1 — нажмите, чтобы перейти к нему"
+  },
+  "withQuote": {
+    "message": "с полной цитатой"
+  },
+  "cancelTarget": {
+    "message": "Отвечать на последнее письмо"
+  },
+  "repliedToTitle": {
+    "message": "Перейти к письму, на которое это ответ"
+  },
+  "quoteSourceTitle": {
+    "message": "Нажмите, чтобы перейти к цитируемому письму"
+  },
+  "quoteSourceNotFound": {
+    "message": "Цитата не найдена в этой переписке"
+  },
+  "replyToLabel": {
+    "message": "Ответ получат:"
+  },
+  "removeRecipient": {
+    "message": "Не отправлять: $1"
+  },
+  "addRecipient": {
+    "message": "Добавить адресата"
+  },
+  "addAddress": {
+    "message": "Другой адрес…"
+  },
+  "resetRecipients": {
+    "message": "Сбросить"
+  },
+  "noRecipients": {
+    "message": "нет адресатов"
   }
 }
