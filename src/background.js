@@ -29,6 +29,9 @@ const MAX_INLINE_IMAGE = 2 * 1024 * 1024;
 // Getting the text of a message makes Thunderbird parse all of it, attachments
 // included, on its main thread (about 0.1 s per megabyte): above this size only on request.
 const BIG_MESSAGE = 1.5 * 1024 * 1024;
+// A mail in which nothing can be seen is looked at again after these waits, while its conversation is open...
+const BLANK_RETRY = [1500, 4000, 10000, 30000, 90000];
+const FRESH = 3600000; // ...and only while it is this new: older than that it is taken to be empty
 const CACHE_VERSION = 7; // bump when the way bodies are prepared changes
 const SKIP_FOLDERS = ["trash", "junk", "drafts", "templates", "outbox"];
 
@@ -39,6 +42,7 @@ const drafts = new Map(); // conversation key -> unsent quick-reply text
 const replyState = new Map(); // conversation key -> { target, custom }: the message picked to answer, recipients changed by hand
 const outgoing = new Map(); // compose tab id -> details captured right before sending
 const localSent = new Map(); // subject key -> replies sent in this session, until their copy shows up in a folder
+const sentText = new Map(); // Message-ID -> { text, parent } of a mail sent from here, shown until its copy can be read
 const seeds = new Map(); // tab id -> messages of the thread that was just clicked
 const lastShown = new Map(); // tab id -> { at, message }: the single message Thunderbird last loaded there
 const fromChoice = new Map(); // conversation key -> identity the user picked in the "From" box
@@ -283,6 +287,9 @@ async function metaOf(msg) {
   let meta = null;
   try {
     const h = await browser.messages.getHeaders(msg.id);
+    if (!Object.keys(h).length) {
+      return null; // listed before its content is there (see bodyOf): asked again next time
+    }
     const refs = [...parseMessageIds((h.references || []).join(" ")), ...parseMessageIds((h["in-reply-to"] || []).join(" "))];
     const answered = parseMessageIds((h["in-reply-to"] || []).join(" "))[0] || parseMessageIds((h.references || []).join(" ")).at(-1);
     meta = { refs: [...new Set(refs)], replyTo: h["reply-to"] || [], parent: answered || "" };
@@ -404,7 +411,8 @@ async function bodyOf(msg, force = false) {
     return bodyCache.get(msg.id);
   }
   const stored = await diskGet(msg.headerMessageId);
-  if (stored) {
+  // (Up to 0.5.0 the result of reading a mail whose text was not there yet got saved: such a record is read anew.)
+  if (stored && ("html" in stored || "cut" in stored || stored.atts?.length)) {
     diag.bodiesFromDisk++;
     return remember(bodyCache, msg.id, stored, 80);
   }
@@ -422,10 +430,12 @@ async function bodyOf(msg, force = false) {
     // No attachment list is not worth failing the bubble for.
   }
   const inline = new Set();
+  let seen = false;
   try {
     const parts = await browser.messages.listInlineTextParts(msg.id);
     const html = parts.find(p => p.contentType === "text/html");
     const plain = parts.find(p => p.contentType === "text/plain");
+    seen = !!(html || plain);
     if (html && html.content.length <= MAX_HTML) {
       const prepared = prepareHtml(html.content, { forward });
       // Pictures that are part of the mail itself (cid:) travel with it as data: URLs.
@@ -459,9 +469,17 @@ async function bodyOf(msg, force = false) {
   body.atts = attachments
     .filter(a => !inline.has(a.partName))
     .map(a => ({ name: a.name, size: a.size, partName: a.partName }));
+  // Neither text nor attachments: Thunderbird can list a mail before its content is
+  // there (the copy in Sent of a mail sent a moment ago) and then hands out nothing,
+  // without an error. Such a result is not kept, so the next look reads the mail again.
+  const blank = !body.failed && !seen && !attachments.length;
   // Which message this one answers (shown above the bubble unless it is the one right before).
-  body.parent = body.failed ? "" : (await metaOf(msg))?.parent || "";
-  note("body", performance.now() - started, `${Math.round(msg.size / 1024)} KB`);
+  body.parent = body.failed || blank ? "" : (await metaOf(msg))?.parent || "";
+  note("body", performance.now() - started, `${Math.round(msg.size / 1024)} KB${blank ? ", blank" : ""}`);
+  if (blank) {
+    metaCache.delete(msg.id); // its headers were not there either
+    return { ...body, blank: true };
+  }
   if (body.failed) {
     return body; // a failed read (offline) is worth retrying next time
   }
@@ -603,6 +621,12 @@ async function render(session) {
       body: { text: l.text, atts: [], parent: l.parent || "" },
     });
   }
+  // The conversation changed: a mail that shows nothing yet may have got a copy that can be read.
+  for (const [key, waiting] of session.blank) {
+    if (waiting.timer) {
+      sendBody(session, key).catch(e => console.error("tb-chat:", e));
+    }
+  }
   const state = JSON.stringify([items.map(i => [i.key, i.unread]), reply, identityId, incomplete, session.searching, hidden, session.target, session.custom, people.length]);
   if (gen !== session.gen || state === session.state) {
     return;
@@ -659,6 +683,44 @@ function scheduleRecent(session, folderId) {
   }, wait);
 }
 
+/**
+ * Send the display the body of one message of the conversation.
+ * A mail in which nothing can be seen is not taken at its word: another copy of it
+ * is tried, and while the mail is new it is looked at again after a while. Until
+ * then the display gets the text as it was typed here (when it was sent from here)
+ * and is told that the real one follows.
+ */
+async function sendBody(session, key, force = false) {
+  const entry = session.thread?.find(e => e.msg.headerMessageId === key);
+  if (!entry || session.closed) {
+    return;
+  }
+  let body = await bodyOf(entry.msg, force);
+  for (const copy of entry.copies) {
+    if (body.blank && copy !== entry.msg) {
+      body = await bodyOf(copy, force);
+    }
+  }
+  if (!body.blank) {
+    clearTimeout(session.blank.get(key)?.timer);
+    session.blank.delete(key);
+  } else {
+    const state = session.blank.get(key) || { tries: 0, timer: null };
+    session.blank.set(key, state);
+    const wait = Date.now() - entry.msg.date < FRESH ? BLANK_RETRY[state.tries] : undefined;
+    if (wait !== undefined && !state.timer) {
+      state.tries++;
+      state.timer = setTimeout(() => {
+        state.timer = null;
+        sendBody(session, key, force).catch(e => console.error("tb-chat:", e));
+      }, wait);
+    }
+    const typed = sentText.get(key);
+    body = { text: typed?.text || "", atts: [], parent: typed?.parent || "", blank: !!state.timer };
+  }
+  post(session, { t: "body", key, body });
+}
+
 /** Load the bodies the display asked for, a few at a time, latest request first. */
 async function pumpBodies(session) {
   if (session.loading >= 3) {
@@ -667,10 +729,7 @@ async function pumpBodies(session) {
   session.loading++;
   while (session.wanted.length && !session.closed) {
     const key = session.wanted.shift();
-    const entry = session.thread?.find(e => e.msg.headerMessageId === key);
-    if (entry) {
-      post(session, { t: "body", key, body: await bodyOf(entry.msg) });
-    }
+    await sendBody(session, key);
     session.asked.delete(key);
   }
   session.loading--;
@@ -898,10 +957,7 @@ async function onPortMessage(session, m) {
     // Nothing below makes sense before "hello" has been answered.
   } else if (m.t === "need" && m.force) {
     for (const key of m.keys) {
-      const entry = session.thread.find(e => e.msg.headerMessageId === key);
-      if (entry) {
-        post(session, { t: "body", key, body: await bodyOf(entry.msg, true) });
-      }
+      await sendBody(session, key, true);
     }
   } else if (m.t === "need") {
     for (const key of m.keys.reverse()) {
@@ -1012,6 +1068,7 @@ browser.runtime.onConnect.addListener(port => {
     timer: null,
     wanted: [],
     asked: new Set(),
+    blank: new Map(), // message key -> { tries, timer } of a mail that shows nothing yet
     loading: 0,
   };
   port.onMessage.addListener(m => onPortMessage(session, m).catch(e => console.error("tb-chat:", e)));
@@ -1024,7 +1081,7 @@ browser.runtime.onConnect.addListener(port => {
 });
 
 // For poking around from the add-on's debugging console.
-globalThis.tbChat = { sessions, localSent, metaCache, bodyCache, seeds, diag, findQuoted };
+globalThis.tbChat = { sessions, localSent, metaCache, bodyCache, seeds, diag, findQuoted, diskGet, diskPut };
 
 // --- Live updates -----------------------------------------------------------
 
@@ -1102,15 +1159,15 @@ browser.compose.onAfterSend.addListener(async (tab, info) => {
     } catch {
       // The answered message is gone: no "in reply to" line then.
     }
-    const list = localSent.get(subject) || [];
-    list.push({
+    const sent = {
       mid: info.headerMessageId.replace(/^<|>$/g, ""),
       date: Date.now(),
       text: chatText(text, { forward: isForward(details.subject) }),
       from,
       parent,
-    });
-    localSent.set(subject, list);
+    };
+    localSent.set(subject, [...(localSent.get(subject) || []), sent]);
+    remember(sentText, sent.mid, { text: sent.text, parent }, 30);
   }
   for (const session of sessions) {
     if (session.subject === subject) {

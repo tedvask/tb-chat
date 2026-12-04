@@ -443,7 +443,7 @@
     entry.row.setAttribute("data-flash", "");
     setTimeout(() => entry.row.removeAttribute("data-flash"), 2300);
     hit = needles?.length ? { key, needles, until: Date.now() + 10000 } : null;
-    if (hit && entry.hasBody && !entry.big) {
+    if (hit && entry.hasBody && !entry.big && entry.content) {
       markHit(entry);
     }
   }
@@ -842,6 +842,9 @@
   function fillBody(entry, body) {
     entry.hasBody = true;
     entry.big = !!body.big;
+    // Nothing could be read in the mail yet (the copy in Sent of a mail sent a moment
+    // ago): the background looks again, and what is shown now gets replaced.
+    entry.blank = !!body.blank;
     entry.parent = body.parent || "";
     entry.content = entry.textEl;
     entry.plain = null;
@@ -852,6 +855,11 @@
     if (body.failed) {
       entry.textEl.classList.add("loading");
       entry.textEl.textContent = t("bodyFailed");
+      entry.content = null;
+    } else if (body.blank && !body.text) {
+      entry.textEl.classList.add("loading");
+      entry.textEl.textContent = t("loading");
+      entry.content = null;
     } else if (body.big) {
       // Reading a mail with tens of megabytes of attachments freezes Thunderbird for seconds: only on request.
       const note = el("span", "big", t("bigMessage", formatSize(body.size)) + " ");
@@ -868,7 +876,7 @@
     } else {
       fillText(entry.textEl, body);
     }
-    if (hit?.key === entry.item.key && !entry.big && Date.now() < hit.until) {
+    if (hit?.key === entry.item.key && !entry.big && entry.content && Date.now() < hit.until) {
       markHit(entry);
     }
     entry.attsEl.replaceChildren();
@@ -928,7 +936,7 @@
     meta.append(open, dot, time);
     bubble.append(author, ref, textEl, attsEl, meta);
     row.append(bubble, act);
-    return { row, bubble, author, ref, act, textEl, attsEl, open, dot, time, item, hasBody: false, parent: "", content: null, plain: null };
+    return { row, bubble, author, ref, act, textEl, attsEl, open, dot, time, item, hasBody: false, blank: false, parent: "", content: null, plain: null };
   }
 
   function render(message) {
@@ -978,7 +986,7 @@
       entry.dot.hidden = !item.unread || item.mine;
       entry.open.hidden = !!item.local;
       entry.act.hidden = !!item.local;
-      if (item.body && !entry.hasBody) {
+      if (item.body && (!entry.hasBody || entry.blank)) {
         fillBody(entry, item.body);
       }
       nodes.push(entry.row);
@@ -1075,7 +1083,7 @@
       leaveChat();
     } else if (message.t === "body") {
       const entry = rows.get(message.key);
-      if (entry && (!entry.hasBody || entry.big)) {
+      if (entry && (!entry.hasBody || entry.big || entry.blank)) {
         fillBody(entry, message.body);
         renderRefs();
         renderTarget();

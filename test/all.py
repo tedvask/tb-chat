@@ -459,6 +459,65 @@ r = tb.js("""
   return out;""")
 c = tb.chat()
 check("preference off: threads stay collapsed, each click shows its chat", r["after"] == r["rows"] == r["after2"] and r["chat1"] >= 120 and r["chat2"] == 3, r)
+tb.open_folder(INBOX)
+# A mail listed before its content is there (the copy in Sent of a mail sent a moment ago, seen with Gmail):
+# Thunderbird hands out no text, no attachments and no headers for it, and no error either.
+tb.select("a4@example.test"); c = tb.chat(); n = len(c["rows"])
+tb.bg("""
+  const m = browser.messages;
+  window.testBlank = { all: true, ids: [], parts: m.listInlineTextParts, atts: m.listAttachments, heads: m.getHeaders };
+  const blank = id => testBlank.all || testBlank.ids.includes(id);
+  m.listInlineTextParts = id => (blank(id) ? Promise.resolve([]) : testBlank.parts.call(m, id));
+  m.listAttachments = id => (blank(id) ? Promise.resolve([]) : testBlank.atts.call(m, id));
+  m.getHeaders = id => (blank(id) ? Promise.resolve({}) : testBlank.heads.call(m, id));
+""")
+typed = "Письмо, которое почта отдаст не сразу."
+tb.js('Services.prefs.setIntPref("mail.default_send_format", 3);')
+raw = quick_reply(typed)
+tb.js('Services.prefs.clearUserPref("mail.default_send_format");')
+mid = _re.search(r"Message-ID: <([^>]+)>", raw, _re.I).group(1)
+answers = _re.search(r"In-Reply-To: <([^>]+)>", raw, _re.I).group(1)
+for i in range(80):
+    c = tb.chat(wait=False)
+    if c and len(c["rows"]) == n + 1 and "local" not in c["rows"][-1]["cls"]: break
+    time.sleep(0.1)
+time.sleep(0.7); c = tb.chat(wait=False)
+check("unreadable copy in Sent: the bubble keeps the text as it was typed",
+      c and len(c["rows"]) == n + 1 and "local" not in c["rows"][-1]["cls"] and c["rows"][-1]["text"] == typed and not c["rows"][-1]["html"], c and c["rows"][-1])
+saved = tb.bg("return (await tbChat.diskGet(%s)) || null;" % json.dumps(mid))
+check("unreadable copy: nothing is saved for it", saved is None, saved)
+# the same mail arrives in the Inbox as well (a copy to oneself)
+shutil.copy(sorted(glob.glob(W + "/out/*.eml"))[-1], W + "/spool/own-copy.eml")
+tb.js("""const server = MailServices.accounts.getAccount("account1").incomingServer;
+  server.getNewMessages(server.rootFolder.getFolderWithFlags(Ci.nsMsgFolderFlags.Inbox), top.msgWindow, null);""")
+for i in range(100):
+    e = tb.bg("""const e = [...tbChat.sessions].flatMap(s => s.thread || []).find(e => e.msg.headerMessageId == %s);
+      return e ? { shown: e.msg.id, copies: e.copies.map(c => c.id) } : null;""" % json.dumps(mid))
+    if e and len(e["copies"]) == 2: break
+    time.sleep(0.1)
+c = tb.chat(wait=False)
+check("unreadable copy: a second copy that cannot be read either changes nothing", e and len(e["copies"]) == 2 and c and len(c["rows"]) == n + 1 and c["rows"][-1]["text"] == typed and not c["rows"][-1]["html"], (e, c and c["rows"][-1]))
+tb.bg("testBlank.ids = [%d]; testBlank.all = false;" % e["shown"])
+t0 = time.time()
+for i in range(300):
+    c = tb.chat(wait=False)
+    if c and c["rows"][-1]["html"]: break
+    time.sleep(0.1)
+check("unreadable copy: the mail is looked at again and read from its other copy (%.1fs)" % (time.time() - t0), c and c["rows"][-1]["html"] and c["rows"][-1]["text"] == typed and len(c["rows"]) == n + 1, c and c["rows"][-1])
+saved = tb.bg("return (await tbChat.diskGet(%s)) || null;" % json.dumps(mid))
+check("unreadable copy: what was read is saved, with the message it answers", saved and "html" in saved and saved["parent"] == answers, saved)
+# an old mail with nothing in it is simply empty, and what 0.5.0 saved for a mail read too early is not believed
+old = tb.bg("const e = [...tbChat.sessions].flatMap(s => s.thread || []).find(e => e.msg.headerMessageId == 'a4@example.test'); return e.msg.id;")
+was = next(r["text"] for r in c["rows"] if "current" in r["cls"])
+tb.bg("""testBlank.ids = [%d]; tbChat.diskPut("a4@example.test", { text: "", atts: [], parent: "" }); await new Promise(r => setTimeout(r, 400)); tbChat.bodyCache.clear();""" % old)
+tb.select("n1@shop.example"); time.sleep(1); tb.select("a4@example.test"); c = tb.chat(); time.sleep(0.5); c = tb.chat()
+waiting = tb.bg("return [...tbChat.sessions].some(s => [...s.blank.values()].some(w => w.timer));")
+now = c and next(r["text"] for r in c["rows"] if "current" in r["cls"])
+check("empty old mail: shown as empty, not looked at again", was and now == "(no text)" and not waiting, (was, now, waiting))
+tb.bg("""const m = browser.messages; m.listInlineTextParts = testBlank.parts; m.listAttachments = testBlank.atts; m.getHeaders = testBlank.heads; tbChat.bodyCache.clear();""")
+tb.select("n1@shop.example"); time.sleep(1); tb.select("a4@example.test"); c = tb.chat(); time.sleep(0.5); c = tb.chat()
+now = c and next(r["text"] for r in c["rows"] if "current" in r["cls"])
+check("empty record saved for a mail that has text: read anew", was and now == was, (was, now))
 d = tb.bg("return { opens: tbChat.diag.opens, scans: tbChat.diag.scans, bodies: tbChat.diag.bodies, big: tbChat.diag.bigSkipped, events: tbChat.diag.events.length };")
 check("diagnostics are being recorded", d["opens"] > 5 and d["scans"] > 5 and d["bodies"] > 5 and d["big"] >= 1, d)
 print("\nALL PASSED" if ok else "\nSOME FAILED")
